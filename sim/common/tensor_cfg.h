@@ -78,17 +78,33 @@ struct uint4 {
   static constexpr const char* name = "u4";
 };
 
+struct fp8_e4m3 {
+  using dtype = uint8_t;
+  static constexpr uint32_t id = 13;
+  static constexpr uint32_t bits = 8;
+  static constexpr const char* name = "fp8_e4m3";
+};
+
+struct fp8_e5m2 {
+  using dtype = uint8_t;
+  static constexpr uint32_t id = 14;
+  static constexpr uint32_t bits = 8;
+  static constexpr const char* name = "fp8_e5m2";
+};
+
 inline const char* fmt_string(uint32_t fmt) {
   switch (fmt) {
-  case fp32::id:  return fp32::name;
-  case fp16::id:  return fp16::name;
-  case bf16::id:  return bf16::name;
-  case int32::id: return int32::name;
-  case int8::id:  return int8::name;
-  case uint8::id: return uint8::name;
-  case int4::id:  return int4::name;
-  case uint4::id: return uint4::name;
-  default:        return "";
+  case fp32::id:    return fp32::name;
+  case fp16::id:    return fp16::name;
+  case bf16::id:    return bf16::name;
+  case int32::id:   return int32::name;
+  case int8::id:    return int8::name;
+  case uint8::id:   return uint8::name;
+  case int4::id:    return int4::name;
+  case uint4::id:   return uint4::name;
+  case fp8_e4m3::id: return fp8_e4m3::name;
+  case fp8_e5m2::id: return fp8_e5m2::name;
+  default:          return "";
   }
 }
 

@@ -16,6 +16,8 @@
 #include "tensor_cfg.h"
 #include <rvfloats.h>
 #include "core.h"
+#include <cmath>
+#include <limits>
 
 using namespace vortex;
 
@@ -25,6 +27,108 @@ using cfg = vt::wmma_config_t<NUM_THREADS>;
 inline uint64_t nan_box(uint32_t value) {
   return value | 0xffffffff00000000;
 }
+
+// FP8 conversion helpers (simplified TE block logic)
+namespace {
+
+struct Fp8Desc {
+  int exp_bits;
+  int mant_bits;
+  int bias;
+  int exp_max;
+};
+
+inline const Fp8Desc& fp8_desc(uint32_t fmt) {
+  static const Fp8Desc kE4M3{4, 3, 7, 0xF};
+  static const Fp8Desc kE5M2{5, 2, 15, 0x1F};
+  if (fmt == vt::fp8_e4m3::id)
+    return kE4M3;
+  if (fmt == vt::fp8_e5m2::id)
+    return kE5M2;
+  return kE4M3; // default
+}
+
+inline uint8_t float_to_fp8(float value, const Fp8Desc& desc) {
+  if (std::isnan(value)) {
+    return static_cast<uint8_t>((desc.exp_max << desc.mant_bits) | (1u << (desc.mant_bits - 1)));
+  }
+  if (std::isinf(value)) {
+    uint8_t sign = (std::signbit(value) ? 1 : 0) << 7;
+    return sign | static_cast<uint8_t>(desc.exp_max << desc.mant_bits);
+  }
+  if (value == 0.0f) {
+    return static_cast<uint8_t>((std::signbit(value) ? 1 : 0) << 7);
+  }
+
+  union { uint32_t bits; float f; } in = {.f = value};
+  uint32_t sign = (in.bits >> 31) & 0x1;
+  int32_t  exp  = ((in.bits >> 23) & 0xff) - 127;
+  uint32_t mant = in.bits & 0x7fffff;
+
+  int32_t new_exp = exp + desc.bias;
+  const int mant_shift = 23 - desc.mant_bits;
+
+  uint8_t result = static_cast<uint8_t>(sign << 7);
+  if (new_exp >= desc.exp_max) {
+    return result | static_cast<uint8_t>(desc.exp_max << desc.mant_bits);
+  }
+
+  if (new_exp <= 0) {
+    int32_t shift = 1 - new_exp;
+    if (shift > 24) {
+      return result;
+    }
+    uint32_t mantissa = (mant | 0x800000) >> (shift + mant_shift);
+    mantissa &= ((1u << desc.mant_bits) - 1u);
+    if (mantissa == 0) {
+      return result;
+    }
+    return result | static_cast<uint8_t>(mantissa);
+  }
+
+  uint32_t rounded = mant + (1u << (mant_shift - 1));
+  uint32_t mantissa = rounded >> mant_shift;
+  if (mantissa == (1u << desc.mant_bits)) {
+    mantissa = 0;
+    ++new_exp;
+    if (new_exp >= desc.exp_max) {
+      return result | static_cast<uint8_t>(desc.exp_max << desc.mant_bits);
+    }
+  }
+
+  uint32_t mant_mask = (1u << desc.mant_bits) - 1u;
+  return result | static_cast<uint8_t>((new_exp << desc.mant_bits) | (mantissa & mant_mask));
+}
+
+inline float fp8_to_float(uint8_t code, const Fp8Desc& desc) {
+  uint32_t sign = (code >> 7) & 0x1;
+  uint32_t exp  = (code >> desc.mant_bits) & ((1u << desc.exp_bits) - 1u);
+  uint32_t mant = code & ((1u << desc.mant_bits) - 1u);
+
+  if (exp == 0 && mant == 0) {
+    return sign ? -0.0f : 0.0f;
+  }
+  if (exp == static_cast<uint32_t>(desc.exp_max)) {
+    if (mant == 0) {
+      return sign ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+    }
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+
+  float significand = 1.0f;
+  int32_t exponent = static_cast<int32_t>(exp) - desc.bias;
+  if (exp == 0) {
+    significand = static_cast<float>(mant) / static_cast<float>(1u << desc.mant_bits);
+    exponent = 1 - desc.bias;
+  } else {
+    significand += static_cast<float>(mant) / static_cast<float>(1u << desc.mant_bits);
+  }
+
+  float value = std::ldexp(significand, exponent);
+  return sign ? -value : value;
+}
+
+} // namespace
 
 template <typename It, typename Ot>
 struct FMA {
@@ -80,6 +184,51 @@ struct FMA<vt::bf16, vt::bf16> {
     auto xd = rv_fmadd_s(xa, xb, xc, 0, nullptr);
     auto xh = rv_ftob_s(xd, 0, nullptr);
     return xh;
+  }
+};
+
+// FP8 FMA: converts FP16 inputs to FP8, does GEMM, converts back to FP16/FP32
+template <>
+struct FMA<vt::fp8_e4m3, vt::fp32> {
+  static float eval(uint8_t a, uint8_t b, float c) {
+    const auto& desc = fp8_desc(vt::fp8_e4m3::id);
+    float xa = fp8_to_float(a, desc);
+    float xb = fp8_to_float(b, desc);
+    return xa * xb + c;
+  }
+};
+
+template <>
+struct FMA<vt::fp8_e5m2, vt::fp32> {
+  static float eval(uint8_t a, uint8_t b, float c) {
+    const auto& desc = fp8_desc(vt::fp8_e5m2::id);
+    float xa = fp8_to_float(a, desc);
+    float xb = fp8_to_float(b, desc);
+    return xa * xb + c;
+  }
+};
+
+template <>
+struct FMA<vt::fp8_e4m3, vt::fp16> {
+  static uint16_t eval(uint8_t a, uint8_t b, uint16_t c) {
+    const auto& desc = fp8_desc(vt::fp8_e4m3::id);
+    float xa = fp8_to_float(a, desc);
+    float xb = fp8_to_float(b, desc);
+    auto xc = rv_htof_s(c, 0, nullptr);
+    auto xd = rv_fmadd_s(xa, xb, xc, 0, nullptr);
+    return rv_ftoh_s(xd, 0, nullptr);
+  }
+};
+
+template <>
+struct FMA<vt::fp8_e5m2, vt::fp16> {
+  static uint16_t eval(uint8_t a, uint8_t b, uint16_t c) {
+    const auto& desc = fp8_desc(vt::fp8_e5m2::id);
+    float xa = fp8_to_float(a, desc);
+    float xb = fp8_to_float(b, desc);
+    auto xc = rv_htof_s(c, 0, nullptr);
+    auto xd = rv_fmadd_s(xa, xb, xc, 0, nullptr);
+    return rv_ftoh_s(xd, 0, nullptr);
   }
 };
 
@@ -142,6 +291,79 @@ struct FEDP<vt::uint4, vt::int32>{
   }
 };
 
+// FP8 FEDP: Kernel loads FP8 fragments (uint8_t), convert to float for GEMM
+template <>
+struct FEDP<vt::fp8_e4m3, vt::fp32> {
+  static uint32_t eval(const reg_data_t *a_row, const reg_data_t *b_col, uint32_t c_val) {
+    const auto& desc = fp8_desc(vt::fp8_e4m3::id);
+    auto acc = bit_cast<float>(c_val);
+    for (uint32_t z = 0; z < cfg::tcK; ++z) {
+      // Fragments contain FP8 data (uint8_t)
+      const uint8_t* a_fp8 = reinterpret_cast<const uint8_t*>(&a_row[z].u32);
+      const uint8_t* b_fp8 = reinterpret_cast<const uint8_t*>(&b_col[z].u32);
+      constexpr uint32_t ratio = sizeof(uint32_t) / sizeof(uint8_t);
+      for (uint32_t i = 0; i < ratio; ++i) {
+        // Perform FMA (FMA will convert FP8 to float internally)
+        acc = FMA<vt::fp8_e4m3, vt::fp32>::eval(a_fp8[i], b_fp8[i], acc);
+      }
+    }
+    return bit_cast<uint32_t>(acc);
+  }
+};
+
+template <>
+struct FEDP<vt::fp8_e5m2, vt::fp32> {
+  static uint32_t eval(const reg_data_t *a_row, const reg_data_t *b_col, uint32_t c_val) {
+    const auto& desc = fp8_desc(vt::fp8_e5m2::id);
+    auto acc = bit_cast<float>(c_val);
+    for (uint32_t z = 0; z < cfg::tcK; ++z) {
+      // Fragments contain FP8 data (uint8_t)
+      const uint8_t* a_fp8 = reinterpret_cast<const uint8_t*>(&a_row[z].u32);
+      const uint8_t* b_fp8 = reinterpret_cast<const uint8_t*>(&b_col[z].u32);
+      constexpr uint32_t ratio = sizeof(uint32_t) / sizeof(uint8_t);
+      for (uint32_t i = 0; i < ratio; ++i) {
+        // Convert FP8 to float and perform FMA
+        acc = FMA<vt::fp8_e5m2, vt::fp32>::eval(a_fp8[i], b_fp8[i], acc);
+      }
+    }
+    return bit_cast<uint32_t>(acc);
+  }
+};
+
+template <>
+struct FEDP<vt::fp8_e4m3, vt::fp16> {
+  static uint32_t eval(const reg_data_t *a_row, const reg_data_t *b_col, uint32_t c_val) {
+    uint16_t acc = bit_cast<uint16_t>(c_val);
+    for (uint32_t z = 0; z < cfg::tcK; ++z) {
+      // Fragments contain FP8 data (uint8_t)
+      const uint8_t* a_fp8 = reinterpret_cast<const uint8_t*>(&a_row[z].u32);
+      const uint8_t* b_fp8 = reinterpret_cast<const uint8_t*>(&b_col[z].u32);
+      constexpr uint32_t ratio = sizeof(uint32_t) / sizeof(uint8_t);
+      for (uint32_t i = 0; i < ratio; ++i) {
+        acc = FMA<vt::fp8_e4m3, vt::fp16>::eval(a_fp8[i], b_fp8[i], acc);
+      }
+    }
+    return bit_cast<uint32_t>(acc);
+  }
+};
+
+template <>
+struct FEDP<vt::fp8_e5m2, vt::fp16> {
+  static uint32_t eval(const reg_data_t *a_row, const reg_data_t *b_col, uint32_t c_val) {
+    uint16_t acc = bit_cast<uint16_t>(c_val);
+    for (uint32_t z = 0; z < cfg::tcK; ++z) {
+      // Fragments contain FP8 data (uint8_t)
+      const uint8_t* a_fp8 = reinterpret_cast<const uint8_t*>(&a_row[z].u32);
+      const uint8_t* b_fp8 = reinterpret_cast<const uint8_t*>(&b_col[z].u32);
+      constexpr uint32_t ratio = sizeof(uint32_t) / sizeof(uint8_t);
+      for (uint32_t i = 0; i < ratio; ++i) {
+        acc = FMA<vt::fp8_e5m2, vt::fp16>::eval(a_fp8[i], b_fp8[i], acc);
+      }
+    }
+    return bit_cast<uint32_t>(acc);
+  }
+};
+
 using PFN_FEDP = uint32_t (*)(const reg_data_t*, const reg_data_t*, uint32_t);
 
 static PFN_FEDP select_FEDP(uint32_t IT, uint32_t OT) {
@@ -152,6 +374,10 @@ static PFN_FEDP select_FEDP(uint32_t IT, uint32_t OT) {
       return FEDP<vt::fp16, vt::fp32>::eval;
     case vt::bf16::id:
       return FEDP<vt::bf16, vt::fp32>::eval;
+    case vt::fp8_e4m3::id:
+      return FEDP<vt::fp8_e4m3, vt::fp32>::eval;
+    case vt::fp8_e5m2::id:
+      return FEDP<vt::fp8_e5m2, vt::fp32>::eval;
     default:
       std::cout << "Error: unsupported mma format: " << IT << " -> " << OT << "!" << std::endl;
       std::abort();
@@ -161,6 +387,10 @@ static PFN_FEDP select_FEDP(uint32_t IT, uint32_t OT) {
     switch (IT) {
     case vt::fp16::id:
       return FEDP<vt::fp16, vt::fp16>::eval;
+    case vt::fp8_e4m3::id:
+      return FEDP<vt::fp8_e4m3, vt::fp16>::eval;
+    case vt::fp8_e5m2::id:
+      return FEDP<vt::fp8_e5m2, vt::fp16>::eval;
     default:
       std::cout << "Error: unsupported mma format: " << IT << " -> " << OT << "!" << std::endl;
       std::abort();
